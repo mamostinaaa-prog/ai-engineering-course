@@ -114,7 +114,22 @@ def classify(question: dict, hits, result: dict) -> str:
          (без учёта регистра), иначе -> generation_error
       5) Иначе -> ok
     """
-    # TODO 1: замени заглушку на реализацию по шагам выше
+    answer_text = result["answer"]
+    if not question["in_corpus"]:
+        return "ok" if answer_text == REFUSAL_TEXT else "hallucination"
+
+    if answer_text == REFUSAL_TEXT:
+        return "over_refusal"
+
+    sources = result.get("sources") or []
+    expected = question.get("expected") or []
+    if expected and not any(doc_id in sources for doc_id in expected):
+        return "retrieval_error"
+
+    must_contain = (question.get("must_contain") or "").lower()
+    if must_contain and must_contain not in answer_text.lower():
+        return "generation_error"
+
     return "ok"
 
 
@@ -136,14 +151,38 @@ def llm_judge(question: str, context: str, answer_text: str) -> dict:
       answer_relevance, context_relevance, answer_faithfulness,
       overall_verdict, reason
     """
-    # TODO 2: замени заглушку на реальный вызов судьи
-    return {
-        "answer_relevance": "low",
-        "context_relevance": "low",
-        "answer_faithfulness": "low",
-        "overall_verdict": "error",
-        "reason": "TODO 2: llm_judge не реализован",
-    }
+    user_msg = (
+        f"ВОПРОС:\n{question}\n\n"
+        f"КОНТЕКСТ:\n{context}\n\n"
+        f"ОТВЕТ:\n{answer_text}"
+    )
+    try:
+        creds = (os.getenv("GIGACHAT_CREDENTIALS") or "").strip().strip("\"'")
+        with GigaChat(
+            credentials=creds,
+            scope=os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
+            verify_ssl_certs=False,
+        ) as client:
+            response = client.chat({
+                "messages": [
+                    {"role": "system", "content": JUDGE_SYSTEM},
+                    {"role": "user", "content": user_msg},
+                ],
+                "model": "GigaChat",
+                "temperature": 0.2,
+                "max_tokens": 700,
+            })
+
+        raw_text = response.choices[0].message.content.strip()
+        json_start = raw_text.find("{")
+        if json_start < 0:
+            raise ValueError("GigaChat не вернул JSON-объект")
+        judgment, _ = json.JSONDecoder().raw_decode(raw_text[json_start:])
+        if not isinstance(judgment, dict):
+            raise ValueError("Ответ GigaChat должен быть JSON-объектом")
+        return judgment
+    except Exception as e:
+        return {"overall_verdict": "error", "reason": str(e)}
 
 
 # ====================================================================
@@ -301,8 +340,7 @@ def sweep_chunking(client, model, alias: str):
     Вручную запускать ingestion.py несколько раз не нужно — функция сама
     пересобирает индекс Qdrant на каждой комбинации параметров.
 
-    TODO 3: сейчас функция только печатает шапку таблицы — заглушка.
-    Напиши цикл по CHUNK_COMBOS. На каждой итерации:
+    Перебирает CHUNK_COMBOS. На каждой итерации:
       1. ingestion.CHUNK_SIZE = size; ingestion.OVERLAP = overlap
       2. ingestion.build_index(client, model)  — пересобирает индекс, возвращает manifest
       3. counts = run_eval(client, model, alias, verbose=False)
@@ -332,9 +370,27 @@ def sweep_chunking(client, model, alias: str):
     col = f"{'Размер чанка / перекрытие':<26}"
     print(f"\n  {col} | {'чанков':>7} | {'✓ по разметке':>14} | {'✓ по судье':>10}")
     print("  " + _SEP[:72])
-    original = (ingestion.CHUNK_SIZE, ingestion.OVERLAP)
-    # TODO 3: перебор здесь
-    ingestion.CHUNK_SIZE, ingestion.OVERLAP = original
+    try:
+        for size, overlap in CHUNK_COMBOS:
+            ingestion.CHUNK_SIZE = size
+            ingestion.OVERLAP = overlap
+            manifest, _ = ingestion.build_index(client, model)
+            counts = run_eval(client, model, alias, verbose=False)
+
+            in_corpus_rows = [row for row in counts["_rows"] if row["in_corpus"]]
+            markup_ok = sum(row["markup"] == "ok" for row in in_corpus_rows)
+            judge_ok = sum(
+                row["judgment"].get("overall_verdict") == "ok"
+                for row in in_corpus_rows
+            )
+            print(
+                f"  {size:>4} / {overlap:<4}              | "
+                f"{manifest['chunks']:>7} | {markup_ok:>6} / {in_corpus_total:<6} | "
+                f"{judge_ok:>5} / {in_corpus_total}"
+            )
+    finally:
+        ingestion.CHUNK_SIZE, ingestion.OVERLAP = 600, 150
+        ingestion.build_index(client, model)
 
 
 # ====================================================================
@@ -343,9 +399,6 @@ def sweep_chunking(client, model, alias: str):
 
 def resolve_conflicts(hits):
     """Если в выдаче несколько версий одного регламента — оставляет свежую.
-
-    TODO 4: сейчас возвращает hits без изменений — заглушка. С ней
-    demo_conflict() покажет саму проблему, но не решение.
 
     В data/corpus_conflict/REGL-GEN-01-OLD.json лежит устаревшая (version
     2.0, дата 2022-05-14) редакция регламента, который в основном корпусе
@@ -360,7 +413,24 @@ def resolve_conflicts(hits):
     (строки ГГГГ-ММ-ДД сравниваются как даты), остальные выбросить.
     Порядок и score оставшихся точек не менять.
     """
-    return hits
+    newest_by_document = {}
+    for index, hit in enumerate(hits):
+        doc_id = (hit.payload or {}).get("doc_id")
+        group_id = doc_id.removesuffix("-OLD") if doc_id else f"__missing_doc_id_{index}"
+        date = (hit.payload or {}).get("date") or ""
+        if group_id not in newest_by_document or date > newest_by_document[group_id]:
+            newest_by_document[group_id] = date
+
+    resolved = []
+    for index, hit in enumerate(hits):
+        payload = hit.payload or {}
+        doc_id = payload.get("doc_id")
+        group_id = doc_id.removesuffix("-OLD") if doc_id else f"__missing_doc_id_{index}"
+        date = payload.get("date") or ""
+        if date == newest_by_document[group_id]:
+            resolved.append(hit)
+
+    return resolved
 
 
 def demo_conflict(client, model, alias: str):
@@ -395,7 +465,7 @@ def demo_conflict(client, model, alias: str):
               f"дата {p.get('date') or '—':<11} {p.get('section') or ''}")
 
     print(
-        "\nЕсли в выдаче до сих пор обе редакции — TODO 4 ещё не сделан, и "
+        "\nЕсли после фильтрации в выдаче остались обе редакции, "
         "ассистент рискует процитировать «до 3 рабочих дней» из отменённого "
         "документа вместо действующих «до 1 рабочего дня». Разница на "
         "бумаге небольшая, а на производстве — это прямое нарушение "
