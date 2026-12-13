@@ -12,3 +12,7 @@ qdrant_chunks/
 
 # Downloaded external PDF
 module_03/data/sources/ext_gost32601.pdf
+
+# Module 06 runtime data
+module_06/data/incidents.json
+module_06/data/audit_log.jsonl
